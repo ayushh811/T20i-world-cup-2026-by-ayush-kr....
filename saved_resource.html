@@ -1,0 +1,981 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>T20 World Cup 2026 | India &amp; Sri Lanka</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            line-height: 1.6;
+            color: #333;
+            background: #0a0e27;
+            overflow-x: hidden;
+        }
+
+        .stars {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 0;
+        }
+
+        .star {
+            position: absolute;
+            background: white;
+            border-radius: 50%;
+            animation: twinkle 3s infinite;
+        }
+
+        @keyframes twinkle {
+            0%, 100% { opacity: 0.3; }
+            50% { opacity: 1; }
+        }
+
+        header {
+            background: linear-gradient(135deg, #ff6b35 0%, #f7931e 50%, #ffd700 100%);
+            color: white;
+            padding: 4rem 2rem;
+            text-align: center;
+            position: relative;
+            overflow: hidden;
+            z-index: 1;
+            box-shadow: 0 10px 40px rgba(255, 107, 53, 0.5);
+        }
+
+        header::before {
+            content: '🏏';
+            position: absolute;
+            font-size: 20rem;
+            opacity: 0.1;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%) rotate(-15deg);
+            animation: float 6s ease-in-out infinite;
+        }
+
+        @keyframes float {
+            0%, 100% { transform: translate(-50%, -50%) rotate(-15deg); }
+            50% { transform: translate(-50%, -55%) rotate(-10deg); }
+        }
+
+        header h1 {
+            font-size: 4rem;
+            margin-bottom: 1rem;
+            position: relative;
+            z-index: 1;
+            text-shadow: 3px 3px 6px rgba(0,0,0,0.4);
+            animation: slideInDown 1s ease-out;
+            letter-spacing: 2px;
+        }
+
+        @keyframes slideInDown {
+            from {
+                opacity: 0;
+                transform: translateY(-50px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        header p {
+            font-size: 1.5rem;
+            position: relative;
+            z-index: 1;
+            animation: slideInUp 1s ease-out 0.3s both;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        @keyframes slideInUp {
+            from {
+                opacity: 0;
+                transform: translateY(30px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        nav {
+            background: rgba(26, 26, 46, 0.95);
+            backdrop-filter: blur(10px);
+            padding: 1rem;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+        }
+
+        nav ul {
+            list-style: none;
+            display: flex;
+            justify-content: center;
+            flex-wrap: wrap;
+            gap: 3rem;
+        }
+
+        nav a {
+            color: white;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 1.1rem;
+            transition: all 0.3s;
+            position: relative;
+            padding: 0.5rem 0;
+        }
+
+        nav a::after {
+            content: '';
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            width: 0;
+            height: 3px;
+            background: linear-gradient(90deg, #ff6b35, #ffd700);
+            transition: width 0.3s;
+        }
+
+        nav a:hover {
+            color: #ffd700;
+            transform: translateY(-2px);
+        }
+
+        nav a:hover::after {
+            width: 100%;
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 2rem;
+            position: relative;
+            z-index: 1;
+        }
+
+        .hero {
+            background: linear-gradient(135deg, rgba(255, 107, 53, 0.9), rgba(247, 147, 30, 0.9)), 
+                        url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600"><rect fill="%2315803d" width="1200" height="600"/><circle cx="600" cy="300" r="150" fill="%23fff" opacity="0.1"/><path d="M 0 300 Q 300 200 600 300 T 1200 300" stroke="%23fff" stroke-width="3" fill="none" opacity="0.2"/></svg>');
+            background-size: cover;
+            background-position: center;
+            padding: 6rem 2rem;
+            text-align: center;
+            color: white;
+            margin: 3rem 0;
+            border-radius: 30px;
+            box-shadow: 0 20px 60px rgba(255, 107, 53, 0.4);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .hero::before {
+            content: '';
+            position: absolute;
+            top: -50%;
+            left: -50%;
+            width: 200%;
+            height: 200%;
+            background: radial-gradient(circle, rgba(255,255,255,0.1) 0%, transparent 70%);
+            animation: rotate 20s linear infinite;
+        }
+
+        @keyframes rotate {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+
+        .hero h2 {
+            font-size: 3rem;
+            margin-bottom: 1.5rem;
+            position: relative;
+            z-index: 1;
+            text-shadow: 3px 3px 6px rgba(0,0,0,0.5);
+        }
+
+        .hero p {
+            font-size: 1.3rem;
+            position: relative;
+            z-index: 1;
+        }
+
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 2rem;
+            margin: 3rem 0;
+        }
+
+        .card {
+            background: linear-gradient(145deg, #ffffff, #f0f0f0);
+            padding: 2.5rem;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+            transition: all 0.4s ease;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .card::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: -100%;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent);
+            transition: left 0.5s;
+        }
+
+        .card:hover::before {
+            left: 100%;
+        }
+
+        .card:hover {
+            transform: translateY(-10px) scale(1.02);
+            box-shadow: 0 20px 50px rgba(255, 107, 53, 0.3);
+        }
+
+        .card h3 {
+            color: #ff6b35;
+            margin-bottom: 1.5rem;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .card p {
+            color: #555;
+            font-size: 1.1rem;
+            line-height: 1.8;
+        }
+
+        .countdown {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 4rem 2rem;
+            border-radius: 30px;
+            text-align: center;
+            margin: 4rem 0;
+            box-shadow: 0 20px 60px rgba(102, 126, 234, 0.4);
+            position: relative;
+            overflow: hidden;
+        }
+
+        .countdown::before {
+            content: '⏰';
+            position: absolute;
+            font-size: 15rem;
+            opacity: 0.05;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+        }
+
+        .countdown h2 {
+            font-size: 2.5rem;
+            margin-bottom: 3rem;
+            position: relative;
+            z-index: 1;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        .timer {
+            display: flex;
+            justify-content: center;
+            gap: 2rem;
+            flex-wrap: wrap;
+            position: relative;
+            z-index: 1;
+        }
+
+        .time-box {
+            background: rgba(255,255,255,0.2);
+            backdrop-filter: blur(10px);
+            padding: 2rem 2.5rem;
+            border-radius: 20px;
+            min-width: 120px;
+            border: 2px solid rgba(255,255,255,0.3);
+            transition: all 0.3s;
+            animation: pulse 2s ease-in-out infinite;
+        }
+
+        .time-box:hover {
+            transform: scale(1.1);
+            background: rgba(255,255,255,0.3);
+        }
+
+        @keyframes pulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(255,255,255,0.4); }
+            50% { box-shadow: 0 0 20px 10px rgba(255,255,255,0.1); }
+        }
+
+        .time-box span {
+            display: block;
+            font-size: 3rem;
+            font-weight: bold;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        .time-box p {
+            margin-top: 0.5rem;
+            font-size: 1rem;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+
+        .hosts {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 3rem;
+            margin: 4rem 0;
+        }
+
+        .host-card {
+            background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+            color: white;
+            padding: 3rem;
+            border-radius: 25px;
+            text-align: center;
+            position: relative;
+            overflow: hidden;
+            transition: all 0.4s;
+            box-shadow: 0 15px 40px rgba(245, 87, 108, 0.3);
+        }
+
+        .host-card::before {
+            content: '';
+            position: absolute;
+            top: -50%;
+            right: -50%;
+            width: 200%;
+            height: 200%;
+            background: radial-gradient(circle, rgba(255,255,255,0.15) 0%, transparent 70%);
+            animation: pulse 10s infinite;
+        }
+
+        .host-card:hover {
+            transform: translateY(-10px);
+            box-shadow: 0 25px 60px rgba(245, 87, 108, 0.5);
+        }
+
+        .host-card h3 {
+            font-size: 2.5rem;
+            margin-bottom: 1.5rem;
+            position: relative;
+            z-index: 1;
+        }
+
+        .host-card p {
+            font-size: 1.1rem;
+            line-height: 1.8;
+            position: relative;
+            z-index: 1;
+        }
+
+        .section-title {
+            text-align: center;
+            font-size: 3rem;
+            margin: 4rem 0 3rem;
+            color: white;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+            position: relative;
+        }
+
+        .section-title::after {
+            content: '';
+            display: block;
+            width: 100px;
+            height: 4px;
+            background: linear-gradient(90deg, #ff6b35, #ffd700);
+            margin: 1rem auto;
+            border-radius: 2px;
+        }
+
+        .teams-showcase {
+            background: linear-gradient(135deg, rgba(255,255,255,0.1), rgba(255,255,255,0.05));
+            backdrop-filter: blur(10px);
+            padding: 3rem;
+            border-radius: 25px;
+            border: 2px solid rgba(255,255,255,0.1);
+        }
+
+        .teams-showcase h3 {
+            color: #ffd700;
+            font-size: 2rem;
+            margin-bottom: 2rem;
+        }
+
+        .teams-showcase p {
+            color: white;
+            font-size: 1.2rem;
+            line-height: 2.5;
+        }
+
+        footer {
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            color: white;
+            text-align: center;
+            padding: 3rem 2rem;
+            margin-top: 5rem;
+            position: relative;
+            z-index: 1;
+        }
+
+        footer p {
+            font-size: 1.1rem;
+            margin: 0.5rem 0;
+        }
+
+        .trophy-icon {
+            font-size: 3rem;
+            animation: bounce 2s infinite;
+        }
+
+        @keyframes bounce {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-20px); }
+        }
+
+        @media (max-width: 768px) {
+            header h1 {
+                font-size: 2.5rem;
+            }
+            
+            .hero h2 {
+                font-size: 2rem;
+            }
+            
+            nav ul {
+                gap: 1.5rem;
+            }
+
+            .section-title {
+                font-size: 2rem;
+            }
+
+            .time-box {
+                min-width: 90px;
+                padding: 1.5rem;
+            }
+
+            .time-box span {
+                font-size: 2rem;
+            }
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+    <div class="stars" id="stars"><div class="star" style="width: 1.83519px; height: 1.83519px; left: 52.6843%; top: 73.4313%; animation-delay: 0.830657s;"></div><div class="star" style="width: 2.66088px; height: 2.66088px; left: 91.2029%; top: 68.0469%; animation-delay: 1.83604s;"></div><div class="star" style="width: 0.948701px; height: 0.948701px; left: 49.2205%; top: 0.330343%; animation-delay: 1.21784s;"></div><div class="star" style="width: 1.68753px; height: 1.68753px; left: 81.7318%; top: 14.7041%; animation-delay: 0.251027s;"></div><div class="star" style="width: 2.22559px; height: 2.22559px; left: 33.2681%; top: 29.4346%; animation-delay: 0.994962s;"></div><div class="star" style="width: 2.32447px; height: 2.32447px; left: 66.4578%; top: 58.3869%; animation-delay: 2.59818s;"></div><div class="star" style="width: 1.1655px; height: 1.1655px; left: 57.1006%; top: 91.0599%; animation-delay: 1.40972s;"></div><div class="star" style="width: 0.851667px; height: 0.851667px; left: 15.9423%; top: 20.8329%; animation-delay: 1.90759s;"></div><div class="star" style="width: 1.57987px; height: 1.57987px; left: 0.275471%; top: 0.319547%; animation-delay: 1.16194s;"></div><div class="star" style="width: 1.98885px; height: 1.98885px; left: 2.91044%; top: 72.7178%; animation-delay: 0.988614s;"></div><div class="star" style="width: 1.42739px; height: 1.42739px; left: 70.2098%; top: 52.2103%; animation-delay: 0.925253s;"></div><div class="star" style="width: 2.78886px; height: 2.78886px; left: 82.1706%; top: 41.5405%; animation-delay: 1.26808s;"></div><div class="star" style="width: 0.968109px; height: 0.968109px; left: 36.4777%; top: 56.1991%; animation-delay: 2.90086s;"></div><div class="star" style="width: 0.332623px; height: 0.332623px; left: 78.1458%; top: 3.18351%; animation-delay: 1.10362s;"></div><div class="star" style="width: 1.77987px; height: 1.77987px; left: 86.9619%; top: 42.0377%; animation-delay: 1.27738s;"></div><div class="star" style="width: 1.82054px; height: 1.82054px; left: 54.0999%; top: 83.8913%; animation-delay: 1.28868s;"></div><div class="star" style="width: 2.59609px; height: 2.59609px; left: 94.5934%; top: 61.6735%; animation-delay: 0.369374s;"></div><div class="star" style="width: 1.89725px; height: 1.89725px; left: 82.3962%; top: 26.8789%; animation-delay: 2.43679s;"></div><div class="star" style="width: 1.78539px; height: 1.78539px; left: 67.8616%; top: 40.5154%; animation-delay: 1.28166s;"></div><div class="star" style="width: 2.71745px; height: 2.71745px; left: 69.3412%; top: 40.6324%; animation-delay: 1.04545s;"></div><div class="star" style="width: 1.16274px; height: 1.16274px; left: 48.0198%; top: 15.1968%; animation-delay: 2.24884s;"></div><div class="star" style="width: 0.226161px; height: 0.226161px; left: 19.0379%; top: 57.0078%; animation-delay: 1.74214s;"></div><div class="star" style="width: 2.37452px; height: 2.37452px; left: 10.5414%; top: 46.9467%; animation-delay: 1.95986s;"></div><div class="star" style="width: 1.24339px; height: 1.24339px; left: 14.0905%; top: 71.7102%; animation-delay: 1.84624s;"></div><div class="star" style="width: 2.35384px; height: 2.35384px; left: 42.6105%; top: 28.124%; animation-delay: 1.18288s;"></div><div class="star" style="width: 0.239836px; height: 0.239836px; left: 21.4363%; top: 36.4316%; animation-delay: 2.24955s;"></div><div class="star" style="width: 0.510763px; height: 0.510763px; left: 77.6576%; top: 80.1369%; animation-delay: 2.90585s;"></div><div class="star" style="width: 1.31673px; height: 1.31673px; left: 98.8771%; top: 17.5542%; animation-delay: 0.97023s;"></div><div class="star" style="width: 1.24474px; height: 1.24474px; left: 2.15271%; top: 38.6094%; animation-delay: 0.945979s;"></div><div class="star" style="width: 1.64482px; height: 1.64482px; left: 97.2207%; top: 95.0219%; animation-delay: 2.09074s;"></div><div class="star" style="width: 1.10775px; height: 1.10775px; left: 24.6381%; top: 99.0914%; animation-delay: 1.21341s;"></div><div class="star" style="width: 1.12424px; height: 1.12424px; left: 57.6169%; top: 50.4116%; animation-delay: 2.10636s;"></div><div class="star" style="width: 0.758302px; height: 0.758302px; left: 42.2844%; top: 57.7864%; animation-delay: 2.1603s;"></div><div class="star" style="width: 0.0561683px; height: 0.0561683px; left: 99.5851%; top: 41.9474%; animation-delay: 1.55751s;"></div><div class="star" style="width: 2.98681px; height: 2.98681px; left: 64.1322%; top: 62.1412%; animation-delay: 2.56791s;"></div><div class="star" style="width: 0.513409px; height: 0.513409px; left: 13.855%; top: 37.8316%; animation-delay: 0.387028s;"></div><div class="star" style="width: 2.12383px; height: 2.12383px; left: 35.3298%; top: 63.4963%; animation-delay: 1.34744s;"></div><div class="star" style="width: 1.94294px; height: 1.94294px; left: 79.1056%; top: 90.7707%; animation-delay: 2.38438s;"></div><div class="star" style="width: 1.57379px; height: 1.57379px; left: 7.64145%; top: 44.2051%; animation-delay: 1.52371s;"></div><div class="star" style="width: 2.94331px; height: 2.94331px; left: 10.4704%; top: 72.1109%; animation-delay: 2.52692s;"></div><div class="star" style="width: 1.87331px; height: 1.87331px; left: 98.2965%; top: 52.0486%; animation-delay: 2.27586s;"></div><div class="star" style="width: 2.29189px; height: 2.29189px; left: 17.2481%; top: 15.1891%; animation-delay: 0.232422s;"></div><div class="star" style="width: 0.264008px; height: 0.264008px; left: 77.0346%; top: 20.7139%; animation-delay: 0.75028s;"></div><div class="star" style="width: 1.15694px; height: 1.15694px; left: 35.9464%; top: 28.1755%; animation-delay: 1.02108s;"></div><div class="star" style="width: 1.59477px; height: 1.59477px; left: 22.418%; top: 62.8722%; animation-delay: 0.726446s;"></div><div class="star" style="width: 1.04115px; height: 1.04115px; left: 56.8703%; top: 85.7376%; animation-delay: 1.06771s;"></div><div class="star" style="width: 1.35583px; height: 1.35583px; left: 18.853%; top: 45.2264%; animation-delay: 2.90124s;"></div><div class="star" style="width: 0.920179px; height: 0.920179px; left: 70.828%; top: 3.18494%; animation-delay: 0.849568s;"></div><div class="star" style="width: 1.10921px; height: 1.10921px; left: 59.4265%; top: 0.314972%; animation-delay: 2.56181s;"></div><div class="star" style="width: 2.42044px; height: 2.42044px; left: 52.2087%; top: 58.2568%; animation-delay: 2.05898s;"></div><div class="star" style="width: 2.77613px; height: 2.77613px; left: 13.9748%; top: 5.75416%; animation-delay: 2.97917s;"></div><div class="star" style="width: 0.936899px; height: 0.936899px; left: 10.8354%; top: 90.9252%; animation-delay: 2.07325s;"></div><div class="star" style="width: 2.53519px; height: 2.53519px; left: 82.0911%; top: 79.6103%; animation-delay: 2.57566s;"></div><div class="star" style="width: 1.81292px; height: 1.81292px; left: 43.8349%; top: 51.3856%; animation-delay: 0.414532s;"></div><div class="star" style="width: 0.425852px; height: 0.425852px; left: 45.0301%; top: 38.829%; animation-delay: 2.06802s;"></div><div class="star" style="width: 0.733663px; height: 0.733663px; left: 20.2183%; top: 49.9412%; animation-delay: 2.23651s;"></div><div class="star" style="width: 1.67932px; height: 1.67932px; left: 14.7522%; top: 70.5428%; animation-delay: 1.5826s;"></div><div class="star" style="width: 2.47362px; height: 2.47362px; left: 34.4383%; top: 8.52717%; animation-delay: 2.74084s;"></div><div class="star" style="width: 1.93939px; height: 1.93939px; left: 5.16182%; top: 14.3233%; animation-delay: 2.38398s;"></div><div class="star" style="width: 0.819815px; height: 0.819815px; left: 72.4239%; top: 87.2908%; animation-delay: 1.10693s;"></div><div class="star" style="width: 1.15746px; height: 1.15746px; left: 2.91856%; top: 2.34491%; animation-delay: 1.75426s;"></div><div class="star" style="width: 0.204057px; height: 0.204057px; left: 9.42441%; top: 70.4652%; animation-delay: 0.436711s;"></div><div class="star" style="width: 0.0063634px; height: 0.0063634px; left: 89.4121%; top: 4.23539%; animation-delay: 2.9874s;"></div><div class="star" style="width: 0.894133px; height: 0.894133px; left: 0.839885%; top: 40.302%; animation-delay: 1.46368s;"></div><div class="star" style="width: 2.17772px; height: 2.17772px; left: 78.2953%; top: 95.9507%; animation-delay: 1.02292s;"></div><div class="star" style="width: 1.34071px; height: 1.34071px; left: 22.3349%; top: 75.5318%; animation-delay: 1.84644s;"></div><div class="star" style="width: 1.14148px; height: 1.14148px; left: 21.2228%; top: 15.2467%; animation-delay: 2.79062s;"></div><div class="star" style="width: 2.40183px; height: 2.40183px; left: 12.8951%; top: 71.1755%; animation-delay: 0.472584s;"></div><div class="star" style="width: 2.66722px; height: 2.66722px; left: 8.23409%; top: 24.9711%; animation-delay: 2.26433s;"></div><div class="star" style="width: 1.4518px; height: 1.4518px; left: 41.7759%; top: 12.0471%; animation-delay: 0.895035s;"></div><div class="star" style="width: 2.0404px; height: 2.0404px; left: 4.36662%; top: 26.1456%; animation-delay: 2.18733s;"></div><div class="star" style="width: 2.41081px; height: 2.41081px; left: 49.4629%; top: 48.5828%; animation-delay: 0.485779s;"></div><div class="star" style="width: 2.37425px; height: 2.37425px; left: 80.5631%; top: 72.9128%; animation-delay: 2.93953s;"></div><div class="star" style="width: 1.80169px; height: 1.80169px; left: 53.4494%; top: 94.5009%; animation-delay: 1.41081s;"></div><div class="star" style="width: 1.68702px; height: 1.68702px; left: 14.5959%; top: 0.833722%; animation-delay: 0.680259s;"></div><div class="star" style="width: 1.2018px; height: 1.2018px; left: 22.635%; top: 74.4403%; animation-delay: 1.47305s;"></div><div class="star" style="width: 1.01174px; height: 1.01174px; left: 78.9032%; top: 88.8153%; animation-delay: 1.98654s;"></div><div class="star" style="width: 0.303049px; height: 0.303049px; left: 82.0927%; top: 32.8697%; animation-delay: 1.32773s;"></div><div class="star" style="width: 1.08079px; height: 1.08079px; left: 57.3863%; top: 56.9336%; animation-delay: 2.4192s;"></div><div class="star" style="width: 1.27095px; height: 1.27095px; left: 96.1345%; top: 17.6309%; animation-delay: 1.31199s;"></div><div class="star" style="width: 1.93467px; height: 1.93467px; left: 77.8343%; top: 3.47461%; animation-delay: 0.557864s;"></div><div class="star" style="width: 1.6841px; height: 1.6841px; left: 63.6314%; top: 70.9387%; animation-delay: 0.0945014s;"></div><div class="star" style="width: 2.35413px; height: 2.35413px; left: 43.8284%; top: 30.6182%; animation-delay: 2.36202s;"></div><div class="star" style="width: 1.5382px; height: 1.5382px; left: 5.23507%; top: 96.1031%; animation-delay: 2.47738s;"></div><div class="star" style="width: 0.588142px; height: 0.588142px; left: 91.0328%; top: 80.0057%; animation-delay: 1.47723s;"></div><div class="star" style="width: 1.94791px; height: 1.94791px; left: 12.2734%; top: 46.1025%; animation-delay: 1.18716s;"></div><div class="star" style="width: 1.93468px; height: 1.93468px; left: 89.5347%; top: 47.5473%; animation-delay: 0.777111s;"></div><div class="star" style="width: 2.78069px; height: 2.78069px; left: 78.9753%; top: 86.9132%; animation-delay: 1.49931s;"></div><div class="star" style="width: 2.42543px; height: 2.42543px; left: 88.7245%; top: 90.4452%; animation-delay: 1.56613s;"></div><div class="star" style="width: 1.14088px; height: 1.14088px; left: 86.0413%; top: 86.8188%; animation-delay: 2.8348s;"></div><div class="star" style="width: 2.03021px; height: 2.03021px; left: 62.629%; top: 92.9912%; animation-delay: 2.44754s;"></div><div class="star" style="width: 0.0797546px; height: 0.0797546px; left: 58.2365%; top: 86.4437%; animation-delay: 0.325719s;"></div><div class="star" style="width: 1.18358px; height: 1.18358px; left: 12.7303%; top: 23.8852%; animation-delay: 1.14723s;"></div><div class="star" style="width: 0.0594872px; height: 0.0594872px; left: 30.2517%; top: 26.9873%; animation-delay: 2.77456s;"></div><div class="star" style="width: 0.117899px; height: 0.117899px; left: 45.9743%; top: 73.6463%; animation-delay: 1.62444s;"></div><div class="star" style="width: 2.75887px; height: 2.75887px; left: 28.6515%; top: 65.3014%; animation-delay: 0.990644s;"></div><div class="star" style="width: 0.132301px; height: 0.132301px; left: 50.9012%; top: 54.6749%; animation-delay: 0.620159s;"></div><div class="star" style="width: 2.86557px; height: 2.86557px; left: 57.8627%; top: 31.7386%; animation-delay: 1.65536s;"></div><div class="star" style="width: 2.85961px; height: 2.85961px; left: 16.9121%; top: 61.4635%; animation-delay: 0.749952s;"></div><div class="star" style="width: 1.00907px; height: 1.00907px; left: 22.632%; top: 13.7798%; animation-delay: 0.982105s;"></div></div>
+
+    <header>
+        <h1>🏏 T20 WORLD CUP 2026</h1>
+        <p>The Greatest Cricket Spectacle Returns to Asia</p>
+    </header>
+
+    <nav>
+        <ul>
+            <li><a href="https://www.claudeusercontent.com/?domain=claude.ai&amp;errorReportingMode=parent&amp;formattedSpreadsheets=true#home">🏠 Home</a></li>
+            <li><a href="https://www.claudeusercontent.com/?domain=claude.ai&amp;errorReportingMode=parent&amp;formattedSpreadsheets=true#about">📖 About</a></li>
+            <li><a href="https://www.claudeusercontent.com/?domain=claude.ai&amp;errorReportingMode=parent&amp;formattedSpreadsheets=true#venues">🏟️ Venues</a></li>
+            <li><a href="https://www.claudeusercontent.com/?domain=claude.ai&amp;errorReportingMode=parent&amp;formattedSpreadsheets=true#teams">🌍 Teams</a></li>
+            <li><a href="https://www.claudeusercontent.com/?domain=claude.ai&amp;errorReportingMode=parent&amp;formattedSpreadsheets=true#schedule">📅 Schedule</a></li>
+        </ul>
+    </nav>
+
+    <div class="hero">
+        <h2>⚡ Experience Cricket's Fastest Format ⚡</h2>
+        <p>Watch the world's best teams battle for ultimate glory across India &amp; Sri Lanka</p>
+    </div>
+
+    <div class="container">
+        <div class="countdown">
+            <h2>🎯 Tournament Countdown</h2>
+            <div class="timer" id="timer">
+                <div class="time-box">
+                    <span id="days">77</span>
+                    <p>Days</p>
+                </div>
+                <div class="time-box">
+                    <span id="hours">7</span>
+                    <p>Hours</p>
+                </div>
+                <div class="time-box">
+                    <span id="minutes">23</span>
+                    <p>Minutes</p>
+                </div>
+                <div class="time-box">
+                    <span id="seconds">35</span>
+                    <p>Seconds</p>
+                </div>
+            </div>
+        </div>
+
+        <section id="about">
+            <h2 class="section-title">About the Tournament</h2>
+            <div class="info-grid">
+                <div class="card">
+                    <h3>📅 Event Details</h3>
+                    <p><strong>Year:</strong> 2026<br>
+                    <strong>Format:</strong> T20 International<br>
+                    <strong>Teams:</strong> 20 Nations<br>
+                    <strong>Duration:</strong> 4 Weeks of Pure Action<br>
+                    <strong>Matches:</strong> 55+ Thrilling Encounters</p>
+                </div>
+                <div class="card">
+                    <h3>🌏 Host Nations</h3>
+                    <p><strong>Co-hosts:</strong> India &amp; Sri Lanka<br><br>
+                    Two cricket powerhouses unite to deliver an unforgettable tournament. Experience unmatched passion, rich culture, and legendary hospitality.</p>
+                </div>
+                <div class="card">
+                    <h3>🏆 Championship Legacy</h3>
+                    <p>The ICC Men's T20 World Cup represents cricket's ultimate twenty-over showdown. Past champions: India, Pakistan, West Indies, England, Australia, Sri Lanka.</p>
+                </div>
+            </div>
+        </section>
+
+        <div class="hosts">
+            <div class="host-card">
+                <h3>🇮🇳 INDIA</h3>
+                <p>The heartbeat of cricket! Home to the world's most passionate fans and iconic stadiums. From Mumbai's electric Wankhede to Kolkata's legendary Eden Gardens.</p>
+            </div>
+            <div class="host-card">
+                <h3>🇱🇰 SRI LANKA</h3>
+                <p>The emerald island of cricket! Paradise venues with stunning backdrops. Experience matches in Colombo's vibrant atmosphere and Kandy's scenic beauty.</p>
+            </div>
+        </div>
+
+        <section id="venues">
+            <h2 class="section-title">🏟️ Iconic Venues</h2>
+            <div class="info-grid">
+                <div class="card">
+                    <h3>⭐ Wankhede Stadium</h3>
+                    <p><strong>📍 Mumbai, India</strong><br>
+                    Capacity: 33,000<br>
+                    Famous for 2011 World Cup Final victory and electric night matches</p>
+                </div>
+                <div class="card">
+                    <h3>⚡ M. Chinnaswamy Stadium</h3>
+                    <p><strong>📍 Bangalore, India</strong><br>
+                    Capacity: 40,000<br>
+                    Known for batting-friendly pitches and record-breaking T20 scores</p>
+                </div>
+                <div class="card">
+                    <h3>🌟 R. Premadasa Stadium</h3>
+                    <p><strong>📍 Colombo, Sri Lanka</strong><br>
+                    Capacity: 35,000<br>
+                    Sri Lanka's premier venue with world-class facilities</p>
+                </div>
+                <div class="card">
+                    <h3>👑 Eden Gardens</h3>
+                    <p><strong>📍 Kolkata, India</strong><br>
+                    Capacity: 66,000<br>
+                    Cricket's most iconic colosseum with unmatched atmosphere</p>
+                </div>
+                <div class="card">
+                    <h3>💎 Narendra Modi Stadium</h3>
+                    <p><strong>📍 Ahmedabad, India</strong><br>
+                    Capacity: 132,000<br>
+                    World's largest cricket stadium - a modern marvel</p>
+                </div>
+                <div class="card">
+                    <h3>🎯 Pallekele Stadium</h3>
+                    <p><strong>📍 Kandy, Sri Lanka</strong><br>
+                    Capacity: 35,000<br>
+                    Nestled in scenic hills, offering breathtaking views</p>
+                </div>
+            </div>
+        </section>
+
+        <section id="teams" style="margin-top: 5rem;">
+            <h2 class="section-title">🌍 Participating Nations</h2>
+            <div class="teams-showcase">
+                <h3>✨ Confirmed Teams</h3>
+                <p>
+                    🇮🇳 India (Host) • 🇱🇰 Sri Lanka (Host) • 🇦🇺 Australia • 🏴󠁧󠁢󠁥󠁮󠁧󠁿 England • 
+                    🇵🇰 Pakistan • 🇳🇿 New Zealand • 🇿🇦 South Africa • 🇧🇩 Bangladesh • 
+                    🇦🇫 Afghanistan • 🏴󠁧󠁢󠁥󠁮󠁧󠁿 West Indies
+                </p>
+                <h3 style="margin-top: 2rem;">🎯 Plus 10 More Teams Through Qualifiers</h3>
+                <p style="margin-top: 1rem; color: #ffd700;">
+                    Watch as emerging cricket nations battle for their spot in the world's biggest T20 tournament!
+                </p>
+            </div>
+        </section>
+
+        <section style="margin-top: 5rem;">
+            <h2 class="section-title">✨ Why This Tournament is Special</h2>
+            <div class="info-grid">
+                <div class="card">
+                    <h3>🎭 Cultural Extravaganza</h3>
+                    <p>Experience the vibrant cultures of India and Sri Lanka. Traditional music, dance performances, and local cuisine at every match!</p>
+                </div>
+                <div class="card">
+                    <h3>🌟 Star-Studded Lineup</h3>
+                    <p>Watch cricket's biggest superstars in action. Virat Kohli, Babar Azam, Jos Buttler, and many more legends!</p>
+                </div>
+                <div class="card">
+                    <h3>⚡ High-Octane Action</h3>
+                    <p>T20 cricket at its finest! Expect massive sixes, stunning catches, hat-tricks, and nail-biting finishes!</p>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <footer>
+        <div class="trophy-icon">🏆</div>
+        <p style="font-size: 1.5rem; margin-top: 1rem;">T20 World Cup 2026</p>
+        <p>© 2026 ICC T20 World Cup. All rights reserved.</p>
+        <p style="margin-top: 1.5rem; font-size: 1.2rem;">🔥 Get Ready for Cricket's Greatest Celebration! 🔥</p>
+    </footer>
+
+    <script>
+        // Create animated stars
+        const starsContainer = document.getElementById('stars');
+        for (let i = 0; i < 100; i++) {
+            const star = document.createElement('div');
+            star.className = 'star';
+            star.style.width = Math.random() * 3 + 'px';
+            star.style.height = star.style.width;
+            star.style.left = Math.random() * 100 + '%';
+            star.style.top = Math.random() * 100 + '%';
+            star.style.animationDelay = Math.random() * 3 + 's';
+            starsContainer.appendChild(star);
+        }
+
+        // Countdown timer
+        const tournamentDate = new Date('2026-02-01T00:00:00').getTime();
+
+        function updateCountdown() {
+            const now = new Date().getTime();
+            const distance = tournamentDate - now;
+
+            const days = Math.floor(distance / (1000 * 60 * 60 * 24));
+            const hours = Math.floor((distance % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+            const minutes = Math.floor((distance % (1000 * 60 * 60)) / (1000 * 60));
+            const seconds = Math.floor((distance % (1000 * 60)) / 1000);
+
+            document.getElementById('days').textContent = days;
+            document.getElementById('hours').textContent = hours;
+            document.getElementById('minutes').textContent = minutes;
+            document.getElementById('seconds').textContent = seconds;
+
+            if (distance < 0) {
+                document.getElementById('timer').innerHTML = '<p style="font-size: 2.5rem; text-shadow: 2px 2px 4px rgba(0,0,0,0.3);">🎉 Tournament is LIVE! 🎉</p>';
+            }
+        }
+
+        updateCountdown();
+        setInterval(updateCountdown, 1000);
+
+        // Smooth scroll
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                e.preventDefault();
+                const target = document.querySelector(this.getAttribute('href'));
+                if (target) {
+                    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+            });
+        });
+    </script>
+
+</body></html>
